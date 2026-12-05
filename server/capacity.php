@@ -99,6 +99,10 @@ foreach ($rows as $row) {
             elseif ($running && $kv !== null && (float)$kv >= 85) { $status = 'busy'; $reason = 'KV-Cache ' . round((float)$kv) . ' % belegt'; }
             elseif ($running) { $status = 'free'; $reason = 'geladen und im Leerlauf'; }
             elseif ($need !== null && $free !== null && $need > $free + 30) { $status = 'full'; $reason = sprintf('braucht %.0f GB, frei %.0f GB', $need, $free); }
+            elseif (!empty($p['unit_state']['ActiveState']) && $p['unit_state']['ActiveState'] === 'failed') {
+                $status = 'blocked';
+                $reason = 'Engine-Unit failed (Crash-Loop, NRestarts=' . ($p['unit_state']['NRestarts'] ?? '?') . ')';
+            }
             else { $status = 'cold'; $reason = 'startbar' . ($need ? sprintf(' (%.0f GB)', $need) : '') . ($p['load_s'] ?? null ? ', Ladezeit ~' . round((float)$p['load_s']) . ' s' : ''); }
             $engines[] = [
                 'key' => "$sid:$engine:" . $p['id'], 'machine' => $sid,
@@ -114,7 +118,7 @@ foreach ($rows as $row) {
         }
     }
 }
-$rank = ['free' => 0, 'cold' => 1, 'booked' => 2, 'busy' => 3, 'full' => 4, 'offline' => 5];
+$rank = ['free' => 0, 'blocked' => 1, 'cold' => 2, 'booked' => 3, 'busy' => 4, 'full' => 5, 'offline' => 6];
 usort($engines, function ($a, $b) use ($rank) {
     return [$rank[$a['status']], $a['running'] ? 0 : 1, -($a['tps'] ?? 0)] <=> [$rank[$b['status']], $b['running'] ? 0 : 1, -($b['tps'] ?? 0)];
 });

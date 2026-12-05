@@ -213,5 +213,80 @@ class ControlTests(unittest.TestCase):
         self.assertIn("ram_available_gb", data)
 
 
+class UnitGateTests(unittest.TestCase):
+    """WP9: Health-Gate über systemd-User-Units (unit-Feld im Profil)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.port = free_port()
+        self.cfg = {
+            "free_cache": False, "ram_headroom_gb": 0,
+            "profiles": {"eng": {"label": "Eng", "engine": "halogen", "port": self.port,
+                                 "unit": "test-engine.service", "start_timeout": 5}},
+        }
+        self.ctl = control.Controller(self.cfg, state_dir=Path(self.tmp.name))
+        self.orig_run = control._run
+
+    def tearDown(self) -> None:
+        control._run = self.orig_run
+        self.tmp.cleanup()
+
+    def fake_systemctl(self, show_out: str, calls: list):
+        def run(cmd, timeout=10.0):
+            if cmd[:3] == ["systemctl", "--user", "show"]:
+                return 0, show_out
+            calls.append(cmd)
+            return 0, ""
+        return run
+
+    def test_unit_status_parses_fields(self) -> None:
+        control._run = self.fake_systemctl("ActiveState=failed\nNRestarts=30\nResult=exit-code\n", [])
+        us = self.ctl.unit_status("eng")
+        self.assertEqual(us["ActiveState"], "failed")
+        self.assertEqual(us["NRestarts"], "30")
+        self.assertEqual(us["Result"], "exit-code")
+
+    def test_failed_unit_blocks_start(self) -> None:
+        calls: list = []
+        control._run = self.fake_systemctl(
+            "ActiveState=failed\nSubState=failed\nResult=exit-code\nNRestarts=30\n", calls)
+        with self.assertRaises(control.ControlError) as cm:
+            self.ctl.start_profile("eng")
+        msg = str(cm.exception)
+        self.assertIn("Crash-Loop", msg)
+        self.assertIn("test-engine.service", msg)
+        start_cmds = [c for c in calls if c[:3] == ["systemctl", "--user", "start"]]
+        self.assertEqual(start_cmds, [], "Start darf nie bis zur Unit durchkommen")
+        self.assertTrue(any(e["level"] == "error" for e in self.ctl.state["events"]))
+
+    def test_crashloop_inactive_blocks_start(self) -> None:
+        control._run = self.fake_systemctl("ActiveState=inactive\nSubState=dead\nNRestarts=7\n", [])
+        with self.assertRaises(control.ControlError) as cm:
+            self.ctl.start_profile("eng")
+        self.assertIn("Crash-Loop", str(cm.exception))
+
+    def test_active_unit_with_high_restarts_is_allowed(self) -> None:
+        # NRestarts ist kumulativ: ein aktuell laufender Unit darf nicht wegen
+        # eines historischen Crash-Loops dauerhaft gesperrt sein.
+        control._run = self.fake_systemctl("ActiveState=active\nSubState=running\nNRestarts=30\n", [])
+        self.ctl.unit_gate("eng")   # hebt nicht
+
+    def test_no_unit_configured_is_noop(self) -> None:
+        self.ctl.cfg["profiles"]["eng"]["unit"] = ""
+        self.assertIsNone(self.ctl.unit_status("eng"))
+        self.ctl.unit_gate("eng")   # hebt nicht
+
+    def test_snapshot_carries_unit_state(self) -> None:
+        control._run = self.fake_systemctl("ActiveState=active\nNRestarts=2\n", [])
+        snap = self.ctl.snapshot()
+        self.assertEqual(snap["profiles"][0]["unit_state"]["ActiveState"], "active")
+
+    def test_stop_prefers_unit(self) -> None:
+        calls: list = []
+        control._run = self.fake_systemctl("ActiveState=active\n", calls)
+        self.ctl.stop_profile("eng")
+        self.assertIn(["systemctl", "--user", "stop", "test-engine.service"], calls)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

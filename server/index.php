@@ -643,6 +643,7 @@ function renderER() {
 // Daten: control-api.php (Zustand meldet client/control.py mit jedem Messwert).
 // Aktionen werden als Auftrag an das Gerät geschickt und dort lokal ausgeführt.
 let ccData = null, ccTimer = null, ccMachine = null, ccBusy = false;
+let ccWaitId = null, ccWaitTs = 0;   // laufender Auftrag: auf echten Ergebnis-Toast warten
 const CC_PHASE = { idle: 'Bereit', stopping: 'Stoppt', unloading: 'Entlädt Modelle', freeing: 'Gibt Speicher frei',
   waiting_ram: 'Wartet auf RAM', starting: 'Startet', loading: 'Lädt Modell', testing: 'Prüft Generierung',
   measuring: 'Misst RAM', rollback: 'Stellt vorheriges Profil her', restarting: 'Startet neu', error: 'Fehler' };
@@ -670,7 +671,10 @@ async function ccSend(body, confirmText) {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ machine: ccMachine }, body)) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) window.mmToast && window.mmToast(d.message || ('Abgelehnt: ' + (d.error || r.status)), 'err');
-    else window.mmToast && window.mmToast(d.message || 'Auftrag gesendet – das Gerät führt ihn aus.', 'ok');
+    else {
+      window.mmToast && window.mmToast(d.message || 'Auftrag gesendet – das Gerät führt ihn aus.', 'ok');
+      if (d.ok && d.id) { ccWaitId = d.id; ccWaitTs = Date.now(); }   // zweiter Toast folgt mit dem echten Ergebnis
+    }
   } catch (e) { window.mmToast && window.mmToast('Netzwerkfehler', 'err'); }
   ccBusy = false;
   setTimeout(ccLoad, 800);
@@ -690,6 +694,17 @@ function ccRender() {
   }).join('');
   document.getElementById('cc-updated').textContent = 'Aktualisiert ' + ccTime(ccData.server_time);
   const m = ms[ccMachine];
+  // Echtes Ergebnis des letzten Auftrags abholen: Erfolg/Fehler-Toast aus dem recent-Eintrag
+  if (ccWaitId && m) {
+    if (Date.now() - ccWaitTs > 300000) ccWaitId = null;   // nach 5 Min nicht mehr nachwarten
+    else {
+      const doneCmd = (m.recent || []).find(c => c.id === ccWaitId);
+      if (doneCmd) {
+        window.mmToast && window.mmToast((doneCmd.success ? '✓ ' : '✗ ') + (doneCmd.note || (doneCmd.success ? 'Auftrag ausgeführt' : 'Auftrag fehlgeschlagen')), doneCmd.success ? 'ok' : 'err');
+        ccWaitId = null;
+      }
+    }
+  }
   const body = document.getElementById('cc-body');
   if (!m || !m.state) {
     body.innerHTML = `<div class="cc-empty"><b>${ccEsc(m ? m.name : 'Gerät')}</b> meldet noch keine Steuerdaten.<br>

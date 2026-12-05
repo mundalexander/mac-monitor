@@ -44,6 +44,21 @@ try {
 
     $num = function ($v) { return $v === null ? null : (float)$v; };
 
+    // Unit-Zustand je Engine aus dem vom Client gemeldeten control_state (WP11).
+    // Liefert z. B. {ActiveState: 'failed', NRestarts: 30, Result: 'exit-code'}.
+    $unitStates = [];
+    try {
+        $csRows = $pdo->query('SELECT server_id, ts, data FROM control_state')->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($csRows as $cs) {
+            if (time() - (int)$cs['ts'] > 120) continue;   // nur frische Meldungen
+            $st = json_decode((string)$cs['data'], true);
+            if (!is_array($st)) continue;
+            foreach (($st['profiles'] ?? []) as $p) {
+                if (!empty($p['unit_state'])) $unitStates[$p['engine'] ?? 'default'] = $p['unit_state'];
+            }
+        }
+    } catch (Throwable $e) { $unitStates = []; }
+
     echo json_encode([
         'ok' => true,
         'ts' => time(),
@@ -58,6 +73,7 @@ try {
             'ram_pct'    => $num($latest['ram_percent'] ?? null),
             'ctx'        => 196608,
             'requests'   => isset($latest['halogen_requests_total']) ? (int)$latest['halogen_requests_total'] : null,
+            'unit_state' => $unitStates['halogen'] ?? null,
         ],
         'nvidia' => [
             'alive'      => (bool)($latest && (int)($latest['nvidia_alive'] ?? 0) === 1),
@@ -72,6 +88,7 @@ try {
             'gpu_pct'    => $num($latest['egpu_percent'] ?? null),
             'ctx'        => 8192,
             'slots_busy' => isset($latest['nvidia_requests_busy']) ? (int)$latest['nvidia_requests_busy'] : null,
+            'unit_state' => $unitStates['nvidia'] ?? null,
         ],
         'gaming_pc_watt' => $num($latest['gaming_pc_watt'] ?? null),
         'autonomy' => $autonomy,

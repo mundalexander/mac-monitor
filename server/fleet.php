@@ -143,6 +143,11 @@ mm_gate_page();   // PIN-Anmeldung; gemerkte Geräte kommen direkt durch
     var dot = $(prefix+'-dot'), badge = $(prefix+'-badge');
     dot.className = 'dot'; badge.className = 'badge';
     if (!e || e.alive === undefined) { badge.textContent = 'keine Daten'; $(prefix+'-tps').textContent = '–'; return; }
+    if (e.unit_state && e.unit_state.ActiveState === 'failed') {
+      dot.classList.add('off'); badge.classList.add('offline');
+      badge.textContent = 'unit failed · Crash-Loop' + (e.unit_state.NRestarts ? ' (' + e.unit_state.NRestarts + ' Neustarts)' : '');
+      $(prefix+'-tps').textContent = '–'; return;
+    }
     var busy = (e.decode_tps && Number(e.decode_tps) > 0) || (e.slots_busy && Number(e.slots_busy) > 0) || (e.requests && Number(e.requests) > 0);
     if (e.alive) { dot.classList.add(busy ? 'on' : 'idle'); badge.classList.add('online'); badge.textContent = busy ? 'aktiv' : 'bereit'; }
     else { dot.classList.add('off'); badge.classList.add('offline'); badge.textContent = 'offline'; }

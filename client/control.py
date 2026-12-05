@@ -306,6 +306,9 @@ PROFILE_DEFAULTS = {
     "label": "", "engine": "default", "port": 0, "health": "", "start": [], "cwd": "",
     "env": {}, "process_patterns": [], "start_timeout": 900, "smoke_test": True,
     "smoke_model": "", "ram_gb": None,
+    # systemd-User-Unit der Engine (z. B. "container-halogen.service"). Wenn gesetzt,
+    # wird die Engine über diese Unit gestartet/gestoppt und vor jeder Aktion geprüft.
+    "unit": "",
 }
 AGENT_DEFAULTS = {"label": "", "restart": [], "start": [], "stop": [], "process_patterns": [],
                   "health": "", "cwd": "", "env": {}, "start_timeout": 60}
@@ -454,6 +457,48 @@ class Controller:
         a = self.cfg["agents"][aid]
         return bool(a["process_patterns"] and pids_by_pattern(a["process_patterns"]))
 
+    def unit_status(self, pid_: str) -> dict | None:
+        """Zustand der hinterlegten systemd-User-Unit (None wenn keine Unit/kein Linux)."""
+        unit = self.cfg["profiles"].get(pid_, {}).get("unit")
+        if not unit or IS_MAC:
+            return None
+        rc, out = _run(["systemctl", "--user", "show", unit,
+                        "-p", "ActiveState", "SubState", "Result", "NRestarts", "ExecMainStatus"])
+        if rc != 0:
+            return None
+        kv = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k] = v
+        return kv or None
+
+    def unit_gate(self, pid_: str) -> None:
+        """Health-Gate: Start ablehnen, wenn die Engine-Unit failed ist oder im Crash-Loop läuft.
+
+        NRestarts ist kumulativ und bleibt nach einem behobenen Crash-Loop hoch; ein
+        aktuell aktiv laufender Unit wird deshalb nicht allein wegen hoher Zähler gesperrt.
+        """
+        us = self.unit_status(pid_)
+        if not us:
+            return
+        unit = self.cfg["profiles"][pid_]["unit"]
+        state = us.get("ActiveState", "")
+        try:
+            restarts = int(us.get("NRestarts") or 0)
+        except ValueError:
+            restarts = 0
+        if state == "failed":
+            raise ControlError(
+                f"Engine-Unit {unit} ist fehlgeschlagen (Result={us.get('Result') or '?'}, "
+                f"NRestarts={restarts}) — Crash-Loop. Start abgelehnt; zuerst Ursache prüfen: "
+                f"journalctl --user -u {unit}")
+        if restarts >= 5 and state != "active":
+            raise ControlError(
+                f"Engine-Unit {unit} hat {restarts} Neustarts und ist nicht aktiv "
+                f"(Zustand: {state or 'unbekannt'}) — Crash-Loop wahrscheinlich. Start abgelehnt; "
+                f"zuerst Ursache prüfen: journalctl --user -u {unit}")
+
     def required_ram(self, pid_: str) -> float | None:
         m = self.measured.get(pid_) or {}
         hist = [h.get("ram_gb") for h in m.get("history", []) if h.get("ram_gb")]
@@ -476,6 +521,7 @@ class Controller:
                 "running": running, "ram_gb": self.required_ram(pid_),
                 "load_s": last.get("load_s"), "tps": last.get("tps"),
                 "measured_at": last.get("ts"),
+                "unit_state": self.unit_status(pid_),
             })
         agents = [{"id": aid, "label": a["label"], "running": self.agent_running(aid),
                    "can_restart": bool(a["restart"] or a["start"])}
@@ -522,6 +568,16 @@ class Controller:
 
     def stop_profile(self, pid_: str) -> None:
         p = self.cfg["profiles"][pid_]
+        if p.get("unit") and not IS_MAC:
+            self.event(f"Stoppe {p['label']} (Unit {p['unit']})")
+            rc, out = _run(["systemctl", "--user", "stop", p["unit"]],
+                           timeout=float(self.cfg["stop_timeout"]) + 15)
+            if rc == 0:
+                with self._mem:
+                    self.state.setdefault("pids", {}).pop(pid_, None)
+                self._persist()
+                return
+            self.event(f"Unit-Stopp fehlgeschlagen ({out.strip()[:120]}) – fallback auf Prozess-Kill", "warn")
         pids = self.profile_pids(pid_)
         if pids:
             self.event(f"Stoppe {p['label']}")
@@ -695,6 +751,11 @@ class Controller:
             raise ControlError(f"Unbekanntes Profil '{pid_}'.")
         p = self.cfg["profiles"][pid_]
         with self.lock(f"profile:{pid_}"):
+            try:
+                self.unit_gate(pid_)
+            except ControlError as exc:
+                self.event(str(exc), "error")
+                raise
             with self._mem:
                 self.state["desired"] = pid_
             prev = next((q for q, qp in self.cfg["profiles"].items()
@@ -731,7 +792,13 @@ class Controller:
         avail = self.wait_ram(need)
         self.event(f"RAM verfügbar: {avail:.1f} GB" + (f" (Bedarf {need:.1f} GB)" if need else " (Bedarf noch unbekannt)"))
         self.phase("starting", f"Starte {p['label']}")
-        proc_pid = self._spawn(pid_, p)
+        if p.get("unit") and not IS_MAC:
+            rc, out = _run(["systemctl", "--user", "start", p["unit"]], timeout=120)
+            if rc != 0:
+                raise ControlError(f"Unit {p['unit']} ließ sich nicht starten: {out.strip()[:160]}")
+            proc_pid = 0
+        else:
+            proc_pid = self._spawn(pid_, p)
         with self._mem:
             self.state.setdefault("pids", {})[pid_] = proc_pid
             self.state["last_profile"][p["engine"]] = pid_

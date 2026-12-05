@@ -99,7 +99,7 @@ $cmd = [
 $res = mm_commands_update(function (array &$cmds) use ($cmd, $sid, $now) {
     foreach ($cmds as $c) {
         if (empty($c['done']) && ($c['server_id'] ?? '') === $sid
-            && str_starts_with((string)($c['action'] ?? ''), 'control_') && $now - (int)$c['ts'] < 900) {
+            && str_starts_with((string)($c['action'] ?? ''), 'control_') && $now - (int)$c['ts'] < 180) {
             return false;   // nur ein offener Steuerauftrag je Gerät
         }
     }
