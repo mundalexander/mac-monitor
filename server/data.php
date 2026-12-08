@@ -32,17 +32,20 @@ function solarThreshold($w) {
 
 $rangeMap = ['10m' => 0.167, '30m' => 0.5, '1h' => 1, '6h' => 6, '12h' => 12, '24h' => 24];
 $rangeKey = $_GET['range'] ?? '1h';
-$cleanup = isset($_GET['cleanup']);
+$cleanup = ($_GET['cleanup'] ?? '') === '1';  // Nur explizit '1', nicht isset()
 $hours    = $rangeMap[$rangeKey] ?? 1;
 $host     = isset($_GET['host']) ? trim((string)$_GET['host']) : null;
 $serverId = isset($_GET['server_id']) ? trim((string)$_GET['server_id']) : null;
 $cutoff   = time() - $hours * 3600;
 
 // ── Maintenance: delete stale hosts ──────────────────────────────
+// SICHERHEIT: Nur POST + Session (nicht API-Key), sonst CSRF-Risiko
 if ($cleanup) {
-    $pdo = new PDO('sqlite:' . __DIR__ . '/metrics.sqlite');
-    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    $pdo->exec('PRAGMA journal_mode=WAL');
+    mm_require_session();  // Nur Browser-Session, kein Geräteschlüssel
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        json_response(405, ['error' => 'method_not_allowed', 'message' => 'Cleanup nur per POST']);
+    }
+    $pdo = db();  // Verwende zentrale DB-Verbindung (config.php)
     $stmt = $pdo->prepare("DELETE FROM metrics WHERE host != 'BigMac'");
     $stmt->execute();
     $pdo->exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -64,7 +67,8 @@ if ($serverId !== null) {
 }
 
 // Also discover any server_ids in the DB not in the registry (forward compat)
-$dbServerIds = $pdo->query("SELECT DISTINCT server_id FROM metrics WHERE server_id IS NOT NULL")->fetchAll(PDO::FETCH_COLUMN);
+// SICHERHEIT: LIMIT 20 um Response-DoS zu verhindern
+$dbServerIds = $pdo->query("SELECT DISTINCT server_id FROM metrics WHERE server_id IS NOT NULL LIMIT 20")->fetchAll(PDO::FETCH_COLUMN);
 foreach ($dbServerIds as $sid) {
     if (!in_array($sid, $serverIdsToQuery, true)) {
         $serverIdsToQuery[] = $sid;
@@ -298,7 +302,10 @@ foreach ($serverIdsToQuery as $sid) {
 
     // 1.2.1: letzte echte Decode-Messung (Engine im Leerlauf zeigt sonst 0)
     if ($serverData['latest'] !== null) {
+        // SICHERHEIT: Whitelist für erlaubte Spalten (verhindert SQL-Injection)
+        $allowedCols = ['halogen_decode_tps', 'nvidia_decode_tps'];
         foreach (['halogen_decode_tps' => 'halogen_decode_last', 'nvidia_decode_tps' => 'nvidia_decode_last'] as $col => $key) {
+            if (!in_array($col, $allowedCols, true)) continue;  // Whitelist-Check
             try {
                 $st = $pdo->prepare("SELECT ts, $col AS v FROM metrics
                                      WHERE server_id = :sid AND ts >= :c AND $col > 0.5
@@ -321,17 +328,35 @@ foreach ($serverIdsToQuery as $sid) {
 }
 
 // ── Fleet Ingest-Geräte (WP5): latest + series aus device_metrics ──────
+// SICHERHEIT: Whitelist für erlaubte Keys (verhindert dass Geräte Response-Felder überschreiben)
+$allowedIngestKeys = ['cpu', 'gpu', 'ram_percent', 'ram_used_gb', 'ram_total_gb', 
+                      'vram_used_gb', 'vram_total_gb', 'gpu_temp', 'gpu_watt',
+                      'tokens_per_second', 'ollama_tps', 'lm_studio_tps',
+                      'ollama_req_count', 'ollama_req_dur_ms', 'lms_req_count', 'lms_req_dur_ms',
+                      'halogen_kv_pool_used', 'halogen_kv_pool_total', 'halogen_kv_pool_pct',
+                      'halogen_tps', 'halogen_prefill_tps', 'halogen_decode_tps', 'halogen_requests_total',
+                      'egpu_percent', 'egpu_vram_used_mb', 'egpu_vram_total_mb', 'egpu_watt', 'egpu_temp',
+                      'gaming_pc_watt', 'nvidia_alive', 'nvidia_kv_pct', 'nvidia_kv_tokens',
+                      'nvidia_decode_tps', 'nvidia_prompt_tps', 'nvidia_requests_busy',
+                      'nvidia_draft_acc', 'nvidia_ctx_total', 'nvidia_recent', 'brain'];
+
 foreach ($ingestIds as $did => $d) {
     if ($serverId !== null && $serverId !== $did) continue;
     $st = $pdo->prepare('SELECT ts, metrics FROM device_metrics WHERE device_id = ? ORDER BY ts DESC LIMIT 1');
     $st->execute([$did]);
     $row = $st->fetch(PDO::FETCH_ASSOC);
     $latestM = $row ? json_decode($row['metrics'], true) : null;
+    // Whitelist: nur erlaubte Keys übernehmen
+    if ($latestM !== null) {
+        $latestM = array_intersect_key($latestM, array_flip($allowedIngestKeys));
+    }
     $st2 = $pdo->prepare('SELECT ts, metrics FROM device_metrics WHERE device_id = ? AND ts >= ? ORDER BY ts ASC');
     $st2->execute([$did, $cutoff]);
     $series = [];
     foreach ($st2->fetchAll(PDO::FETCH_ASSOC) as $r) {
         $m = json_decode($r['metrics'], true) ?: [];
+        // Whitelist: nur erlaubte Keys übernehmen
+        $m = array_intersect_key($m, array_flip($allowedIngestKeys));
         $series[] = array_merge(['ts' => (int)$r['ts']], $m);
     }
     $servers[$did] = [
@@ -348,6 +373,7 @@ foreach ($ingestIds as $did => $d) {
 }
 
 // ── Ollama Request Log ───────────────────────────────────────────────────
+// SICHERHEIT: IPs nur für Session-Nutzer (nicht für API-Key/Gast-PIN)
 $reqStmt = $pdo->prepare("
     SELECT ts, ip, method, endpoint, duration_ms, status
     FROM   requests
@@ -355,14 +381,18 @@ $reqStmt = $pdo->prepare("
     ORDER BY ts ASC
 ");
 $reqStmt->execute([':cutoff' => $cutoff]);
+$requestsRaw = $reqStmt->fetchAll();
+
+// IPs nur für Browser-Session zeigen, nicht für Geräte-Schlüssel
+$showIPs = (mm_api_access() === 'session');
 $requests = array_map(fn($r) => [
     'ts'          => (int)    $r['ts'],
-    'ip'          =>          $r['ip'],
+    'ip'          => $showIPs ? $r['ip'] : null,
     'method'      =>          $r['method'],
     'endpoint'    =>          $r['endpoint'],
     'duration_ms' => (float)  $r['duration_ms'],
     'status'      => (int)    $r['status'],
-], $reqStmt->fetchAll());
+], $requestsRaw);
 
 echo json_encode([
     'range_hours' => $hours,
@@ -370,4 +400,4 @@ echo json_encode([
     'servers'     => $servers,
     'hosts'       => $hosts,  // legacy compat
     'requests'    => $requests,
-]);
+], JSON_INVALID_UTF8_SUBSTITUTE | JSON_HEX_TAG | JSON_HEX_AMP);
