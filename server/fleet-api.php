@@ -9,15 +9,30 @@ header('Content-Type: application/json; charset=utf-8');
 require_once __DIR__ . '/config.php';
 mm_require_api_access();   // Browser-Session, gemerktes Gerät oder Geräteschlüssel
 
+// SICHERHEIT: server_id-Filter akzeptieren (wie data.php)
+$serverId = isset($_GET['server_id']) ? trim((string)$_GET['server_id']) : null;
+
 try {
     $pdo = db();
 
-    $latest = $pdo->query("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+    // SICHERHEIT: Nur Daten des angeforderten Servers (oder alle wenn kein Filter)
+    if ($serverId !== null) {
+        $latest = $pdo->prepare("SELECT * FROM metrics WHERE server_id = ? ORDER BY ts DESC LIMIT 1");
+        $latest->execute([$serverId]);
+        $latest = $latest->fetch(PDO::FETCH_ASSOC);
+    } else {
+        $latest = $pdo->query("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1")->fetch(PDO::FETCH_ASSOC);
+    }
 
     // 24h-Historie, runtergebrochen auf ~120 Punkte (Ø je Chunk)
     $since = time() - 24 * 3600;
-    $rows = $pdo->prepare("SELECT ts, halogen_kv_pool_pct, halogen_decode_tps, nvidia_kv_pct, nvidia_decode_tps, egpu_watt, gaming_pc_watt, egpu_percent FROM metrics WHERE ts >= ? ORDER BY ts ASC");
-    $rows->execute([$since]);
+    if ($serverId !== null) {
+        $rows = $pdo->prepare("SELECT ts, halogen_kv_pool_pct, halogen_decode_tps, nvidia_kv_pct, nvidia_decode_tps, egpu_watt, gaming_pc_watt, egpu_percent FROM metrics WHERE server_id = ? AND ts >= ? ORDER BY ts ASC");
+        $rows->execute([$serverId, $since]);
+    } else {
+        $rows = $pdo->prepare("SELECT ts, halogen_kv_pool_pct, halogen_decode_tps, nvidia_kv_pct, nvidia_decode_tps, egpu_watt, gaming_pc_watt, egpu_percent FROM metrics WHERE ts >= ? ORDER BY ts ASC");
+        $rows->execute([$since]);
+    }
     $all = $rows->fetchAll(PDO::FETCH_ASSOC);
     $step = max(1, intdiv(max(1, count($all)), 120));
     $history = [];
