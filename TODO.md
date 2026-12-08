@@ -12,8 +12,8 @@
 - [x] `data.php`: decode_last Whitelist für Spaltennamen (SQL-Injection-Schutz)
 
 ### 🔴 Offen — Kritisch
-- [ ] `fleet-api.php`: server_id-Filter implementieren (ignoriert aktuell server_id → vermischt Daten)
-- [ ] `fleet-api.php`: Client-IPs nur für Session-Nutzer (nicht für alle Geräteschlüssel)
+- [x] `fleet-api.php`: server_id-Filter implementieren (ignoriert aktuell server_id → vermischt Daten) — **Commit 30a4a11**
+- [ ] `fleet-api.php`: Client-IPs nur für Session-Nutzer (nicht für alle Geräteschlüssel) — **nicht vorhanden in fleet-api.php**
 
 ### 🟡 Offen — Mittel
 - [ ] `auth.php`: CSRF-Token für destruktive Operationen (cleanup, delete, etc.)
